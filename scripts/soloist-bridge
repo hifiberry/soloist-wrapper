@@ -500,6 +500,7 @@ class SoloistConnection:
         if not isinstance(event, dict):
             return
         kind = event.get("type")
+        was_active = self.is_active
         if kind == "auth_state":
             self._update_auth_state(bool(event.get("logged_in")),
                                     bool(event.get("is_active")),
@@ -512,8 +513,35 @@ class SoloistConnection:
         elif kind == "error":
             LOG.warning("Soloist error: %s", event.get("message"))
 
+        if kind in ("auth_state", "device_changed"):
+            if self.is_active and not was_active:
+                # Became the active Connect device. The playback event that
+                # announced it may have been held back as "paused" below, so
+                # ask for a fresh snapshot to report the real state now.
+                self.send({"type": "command", "command": "get_state"})
+            elif was_active and not self.is_active:
+                # Playback moved to another device: this endpoint is no
+                # longer producing audio, whatever the account is doing.
+                self._poster.submit({"type": "state_changed", "state": "paused"})
+
         for acr_event in translate(event):
-            self._poster.submit(acr_event)
+            self._poster.submit(self._gate_inactive(acr_event))
+
+    def _gate_inactive(self, acr_event):
+        """Never report "playing" while Soloist is not the active device.
+
+        Soloist's playback_state/playback_changed describe the Spotify
+        account's Connect session, not this endpoint: with playback on a
+        phone, Soloist still reports status "playing". Forwarded as-is,
+        audiocontrol's ActiveMonitor makes soloist the active player and
+        sends Stop to every other player -- so AirPlaying Spotify from that
+        phone to this device is torn down about a second after it starts.
+        """
+        if (not self.is_active
+                and acr_event.get("type") == "state_changed"
+                and acr_event.get("state") == "playing"):
+            return dict(acr_event, state="paused")
+        return acr_event
 
 
 def read_version_info():

@@ -297,3 +297,72 @@ def test_loop_mode_accepts_track_as_a_song_alias():
 
 def test_unknown_command_is_ignored():
     assert bridge.soloist_command({"command": "teleport"}) == []
+
+
+# -- inactive-device gating ----------------------------------------------
+#
+# Soloist reports the Spotify account's Connect state, so with playback on a
+# phone it still says "playing". Forwarding that made audiocontrol stop every
+# other player (e.g. an AirPlay session from that same phone).
+
+class FakePoster:
+    def __init__(self):
+        self.events = []
+
+    def submit(self, event):
+        self.events.append(event)
+
+
+def _connection(active):
+    poster = FakePoster()
+    conn = bridge.SoloistConnection(poster)
+    conn.is_active = active
+    conn.sent = []
+    conn.send = lambda message: conn.sent.append(message) or True
+    return conn, poster
+
+
+def _states(poster):
+    return [e["state"] for e in poster.events if e["type"] == "state_changed"]
+
+
+def test_inactive_device_never_reports_playing():
+    conn, poster = _connection(active=False)
+    conn._handle_event({"type": "playback_changed", "status": "playing"})
+    conn._handle_event(dict(PLAYBACK_STATE, status="playing"))
+    assert _states(poster) == ["paused", "paused"]
+
+
+def test_active_device_reports_playing():
+    conn, poster = _connection(active=True)
+    conn._handle_event({"type": "playback_changed", "status": "playing"})
+    assert _states(poster) == ["playing"]
+
+
+def test_inactive_device_still_forwards_metadata():
+    conn, poster = _connection(active=False)
+    conn._handle_event(dict(PLAYBACK_STATE, status="playing"))
+    assert any(e["type"] == "song_changed" for e in poster.events)
+
+
+def test_becoming_active_requests_fresh_state():
+    conn, poster = _connection(active=False)
+    conn._handle_event({"type": "device_changed", "is_active": True,
+                        "device_name": "tannoy"})
+    assert conn.sent == [{"type": "command", "command": "get_state"}]
+    assert _states(poster) == []
+
+
+def test_becoming_inactive_reports_paused():
+    conn, poster = _connection(active=True)
+    conn._handle_event({"type": "device_changed", "is_active": False,
+                        "device_name": "tannoy"})
+    assert _states(poster) == ["paused"]
+    assert conn.sent == []
+
+
+def test_unchanged_activity_sends_nothing_extra():
+    conn, poster = _connection(active=True)
+    conn._handle_event({"type": "auth_state", "logged_in": True,
+                        "is_active": True, "device_name": "tannoy"})
+    assert conn.sent == [] and _states(poster) == []
