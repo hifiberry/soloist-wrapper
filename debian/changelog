@@ -8,7 +8,7 @@ hifiberry-soloist-wrapper (0.1.10) trixie; urgency=medium
     about a second. While inactive, "playing" is now forwarded as "paused";
     on becoming active the bridge requests a fresh state, and on ceasing to
     be active it reports "paused". Song, position and queue updates are
-    still forwarded while inactive. Contributed by Jordan Calhoun (#4).
+    still forwarded while inactive. Contributed by jordancalhoun (#4).
 
  -- HiFiBerry <support@hifiberry.com>  Sun, 29 Nov 2026 09:18:05 +0000
 
