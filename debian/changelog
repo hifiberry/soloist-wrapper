@@ -1,3 +1,17 @@
+hifiberry-soloist-wrapper (0.1.10) trixie; urgency=medium
+
+  * Don't report Soloist as playing while it is not the active Spotify
+    Connect device. Soloist's playback events describe the account's
+    Connect session, not this endpoint, so with Spotify playing on a phone
+    the bridge reported "playing" and audiocontrol stopped every other
+    player -- AirPlaying the Spotify app from that phone dropped after
+    about a second. While inactive, "playing" is now forwarded as "paused";
+    on becoming active the bridge requests a fresh state, and on ceasing to
+    be active it reports "paused". Song, position and queue updates are
+    still forwarded while inactive. Contributed by Jordan Calhoun (#4).
+
+ -- HiFiBerry <support@hifiberry.com>  Sun, 29 Nov 2026 09:18:05 +0000
+
 hifiberry-soloist-wrapper (0.1.9) trixie; urgency=medium
 
   * Restart soloist-bridge and the soloist player on upgrade, and stop them,
