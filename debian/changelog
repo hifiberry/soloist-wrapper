@@ -1,127 +1,14 @@
-hifiberry-soloist-wrapper (0.1.9) trixie; urgency=medium
+hifiberry-soloist-wrapper (0.1.10) trixie; urgency=medium
 
-  * Restart soloist-bridge and the soloist player on upgrade, and stop them,
-    with the update timer and path units, on removal. The postinst only
-    started the bridge, which does nothing for a unit that is already
-    running, so an upgrade left the old bridge and player running -- and a
-    removal left them running at all -- until the next reboot or login. The
-    restart is a try-restart: a player switched off in the WebUI stays off.
+  * Don't report Soloist as playing while it is not the active Spotify
+    Connect device. Soloist's playback events describe the account's
+    Connect session, not this endpoint, so with Spotify playing on a phone
+    the bridge reported "playing" and audiocontrol stopped every other
+    player -- AirPlaying the Spotify app from that phone dropped after
+    about a second. While inactive, "playing" is now forwarded as "paused";
+    on becoming active the bridge requests a fresh state, and on ceasing to
+    be active it reports "paused". Song, position and queue updates are
+    still forwarded while inactive. Contributed by Jordan Calhoun (#4).
 
- -- HiFiBerry <support@hifiberry.com>  Mon, 09 Nov 2026 14:52:10 +0000
+ -- HiFiBerry <support@hifiberry.com>  Sun, 29 Nov 2026 09:18:05 +0000
 
-hifiberry-soloist-wrapper (0.1.8) trixie; urgency=medium
-
-  * Ship the WebUI player descriptor and icon from
-    /usr/share/hifiberry/players.d instead of /etc. A descriptor is package
-    data, not configuration, and shipping it under /etc made it a conffile:
-    on any device where the file already existed -- they were hand-placed
-    before the packages shipped them -- dpkg treated it as a local edit and
-    preserved it, silently, for ever. Such a device never received a single
-    packaged update to its descriptor. The old conffile is removed on
-    upgrade; /etc/hifiberry/players.d still works and takes precedence, for
-    an administrator who genuinely wants to override or add a player.
-    Requires hifiberry-configurator 2.17.6, which reads both directories.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 20:00:00 +0000
-
-hifiberry-soloist-wrapper (0.1.7) trixie; urgency=medium
-
-  * Descriptor: describe the API key setting and link to Spotify's Soloist
-    documentation, so the field says what it wants and where to get it
-    rather than only "Paste your key". Needs hifiberry-configurator 2.17.4.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 17:30:00 +0000
-
-hifiberry-soloist-wrapper (0.1.6) trixie; urgency=medium
-
-  * Descriptor: declare setup.base_url = /api/soloist. The web interface
-    drives the binary download from this rather than recognising the
-    player by name. Needs hifiberry-configurator 2.17.3, which passes the
-    field through, and hifiberry-webui 0.23.0, which reads it.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 16:30:00 +0000
-
-hifiberry-soloist-wrapper (0.1.5) trixie; urgency=medium
-
-  * Player icon: use the Spotify mark. The shipped soloist.svg drew a
-    letter "B" inside a circle -- a placeholder that never got replaced --
-    so the Players page showed a circled B for a Spotify Connect player.
-    The extension card looked right only because it draws from a different
-    source (XB-Extension-Icon-Url), which already pointed at spotify.svg.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 14:30:00 +0000
-
-hifiberry-soloist-wrapper (0.1.4) trixie; urgency=medium
-
-  * Player descriptor: mark the maintainer as Wanted, so the card reads
-    "Looking for maintainer" and links to maintainers-wanted.md.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 14:00:00 +0000
-
-hifiberry-soloist-wrapper (0.1.3) trixie; urgency=medium
-
-  * Declare conflicts_with: ["librespot"] in the player descriptor. Only one
-    Spotify Connect endpoint may advertise at a time; soloist.service has
-    carried Conflicts=librespot.service from the start, but that only stops
-    the two running simultaneously. Nothing stopped both being *enabled*, so
-    both started at boot and whichever won the race stopped the other,
-    giving a different Spotify player on different boots.
-  * Requires hifiberry-configurator 2.17.1, which passes the new field
-    through /api/v1/players.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 09:30:00 +0000
-
-hifiberry-soloist-wrapper (0.1.2) trixie; urgency=medium
-
-  * Do not restart config-server from the postinst. When the WebUI installs
-    an extension, config-server is the process running apt and it holds the
-    job the UI polls in memory; restarting from the postinst -- which runs
-    during dpkg's configure step, part-way through the install -- destroyed
-    that job. apt survived (the runner starts it under systemd-run) so the
-    package installed correctly, but the UI polled an id that no longer
-    existed and sat on "Configuring" indefinitely.
-    The restart was also unnecessary: configurator already reloads conf.d in
-    place after every extension install, via refresh_system_state().
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 09:00:00 +0000
-
-hifiberry-soloist-wrapper (0.1.1) trixie; urgency=medium
-
-  * Declare the extension metadata the WebUI catalog reads. 0.1.0 shipped
-    only XB-Hifiberry-Extension, so the card fell back to every default:
-    it showed the raw package name "hifiberry-soloist-wrapper" and was
-    filed under "Tools" rather than "Players".
-    - XB-Extension-Name: Spotify Soloist
-    - XB-Extension-Category: player
-    - XB-Extension-Needs-Reboot: no
-    - XB-Extension-Icon-Url pointing at the spotify.svg that
-      hifiberry-webui already ships, so it resolves without internet
-  * Correct the SIGTERM handler's docstring, which described a
-    PartOf=soloist.service that the bridge unit deliberately does not have.
-
- -- HiFiBerry <support@hifiberry.com>  Thu, 20 Aug 2026 07:00:00 +0000
-
-hifiberry-soloist-wrapper (0.1.0) trixie; urgency=medium
-
-  * Initial release: registers Spotify Soloist as an external Spotify
-    Connect player. Spotify's Soloist binary may not be redistributed, so
-    this package never ships it -- it is downloaded from Spotify's CDN onto
-    the device itself, on the user's request, using their own API key.
-    - soloist-fetch downloads and installs the Soloist binary, verifies it
-      runs, and records its version/build date for expiry tracking
-    - start-soloist reads the user's API key from ConfigDB and launches
-      Soloist as a Spotify Connect endpoint (systemd --user soloist.service,
-      WebUI-toggleable, disabled by default; conflicts with librespot)
-    - soloist-update, plus soloist-update.timer (daily) and
-      soloist-update.path (expiry-flag-triggered), refresh the build before
-      Spotify's 90-day expiry
-    - soloist-bridge bridges Soloist's local WebSocket to audiocontrol for
-      metadata, artwork, queue and transport control, and serves the
-      WebUI's setup API (GET /status, POST /install) on 127.0.0.1:3549
-    - ACR player descriptor and WebUI player card (Players page)
-    - nginx drop-in proxying /api/soloist/status and /api/soloist/install,
-      and the matching auth-gateway tier manifest
-    - config-server permission drop-in for the soloist/soloist-bridge
-      systemd units
-
- -- HiFiBerry <support@hifiberry.com>  Wed, 19 Aug 2026 12:00:00 +0000
