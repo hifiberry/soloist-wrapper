@@ -165,9 +165,8 @@ def test_playback_state_expands_to_several_acr_events():
     assert "position_changed" in kinds
     assert "shuffle_changed" in kinds
     assert "loop_mode_changed" in kinds
-    # Volume is never translated -- see the module docstring. The bridge
-    # never syncs volume in either direction; the device volume is the only
-    # control, pinned once at login by start-soloist.
+    # Volume is never translated: audiocontrol's volume is global, not a
+    # property of a player. VolumeLink handles it.
     assert "volume_changed" not in kinds
     assert not any(k.startswith("volume") for k in kinds)
 
@@ -221,9 +220,8 @@ def test_queue_changed_maps_upcoming_only():
     assert queue["queue"][0]["uri"] == "spotify:track:next"
 
 
-def test_volume_changed_produces_nothing():
-    # Deliberate: Soloist attenuates in software (confirmed on hardware),
-    # so double-attenuation risk means the bridge must never forward this.
+def test_volume_changed_is_not_a_player_event():
+    # audiocontrol's volume is global, so this goes to VolumeLink instead.
     assert bridge.translate({"type": "volume_changed", "volume": 40}) == []
 
 
@@ -248,7 +246,8 @@ def test_command_translation_covers_the_acr_vocabulary():
 
 
 def test_no_command_ever_sets_volume():
-    # Never send set_volume, for any input -- see the module docstring.
+    # audiocontrol never sends one player a volume command; only VolumeLink
+    # sends set_volume.
     for command in ("play", "pause", "stop", "next", "previous", "set_shuffle",
                      "set_loop_mode", "seek", "set_volume", "volume"):
         for message in bridge.soloist_command({"command": command, "position": 1,
@@ -366,3 +365,308 @@ def test_unchanged_activity_sends_nothing_extra():
     conn._handle_event({"type": "auth_state", "logged_in": True,
                         "is_active": True, "device_name": "tannoy"})
     assert conn.sent == [] and _states(poster) == []
+
+
+# -- volume sync ----------------------------------------------------------
+#
+# Times are seconds. SETTLE is 1.0, so "later" below is always past it.
+
+def _linked(level=30):
+    """A VolumeSync with both sides at `level`, some time after the start."""
+    sync = bridge.VolumeSync()
+    assert sync.device_report(level, 0) == []
+    assert sync.link(0) == [("soloist", level), ("ask", None)]
+    sync.soloist_state(level)
+    assert sync.poll(1.0) == []
+    assert sync.next_deadline() is None
+    return sync
+
+
+def test_device_volume_wins_when_the_link_starts():
+    # Soloist's own default is 40 and a stored value can be anything: until it
+    # has taken over the device volume, nothing it says may reach the speaker.
+    sync = bridge.VolumeSync()
+    sync.device_report(20.1, 0)
+    assert sync.link(0) == [("soloist", 20), ("ask", None)]
+    assert sync.soloist_report(100, 0.1) == []
+    sync.soloist_state(100)
+    assert sync.poll(1.0) == [("soloist", 20), ("ask", None)]
+    assert sync.soloist_report(100, 1.1) == []
+    assert sync.soloist_report(20, 1.2) == []
+    sync.soloist_state(20)
+    assert sync.soloist_report(25, 1.3) == [("device", 25)]
+
+
+def test_app_works_right_after_a_start_with_equal_volumes():
+    # The usual start: start-soloist passes the device volume. Soloist does
+    # not answer a set_volume to the volume it has; only its state confirms.
+    sync = bridge.VolumeSync()
+    sync.device_report(20, 0)
+    sync.link(0)
+    sync.soloist_state(20)
+    assert sync.soloist_report(26, 0.2) == [("device", 26)]
+    assert sync.soloist_report(20, 0.5) == [("device", 20)]
+
+
+def test_link_waits_for_a_device_volume():
+    sync = bridge.VolumeSync()
+    assert sync.link(0) == []
+    sync.soloist_state(100)
+    assert sync.soloist_report(100, 0.1) == []
+    assert sync.device_report(20, 0.2) == [("soloist", 20), ("ask", None)]
+
+
+def test_unanswered_soloist_is_asked_again_with_growing_delay():
+    sync = bridge.VolumeSync()
+    sync.device_report(20, 0)
+    sync.link(0)
+    now, delays = 0, []
+    for _ in range(8):
+        delays.append(sync.next_deadline() - now)
+        now = sync.next_deadline()
+        assert sync.poll(now) == [("soloist", 20), ("ask", None)]
+    assert delays == [1, 2, 4, 8, 16, 30, 30, 30]
+
+
+def test_spotify_slider_moves_the_device_without_feedback():
+    sync = _linked()
+    assert sync.soloist_report(37, 2.0) == [("device", 37)]
+    assert sync.soloist_report(44, 2.3) == [("device", 44)]
+    # audiocontrol's reports arrive late and twice, 37 even after 44 was set.
+    for value, now in ((37, 2.31), (44, 2.35), (37, 2.4), (44.3, 2.5)):
+        assert sync.device_report(value, now) == []
+    assert sync.poll(3.2) == []
+    assert sync.poll(3.3) == []
+    assert sync.next_deadline() is None
+
+
+def test_device_change_moves_the_spotify_slider_without_feedback():
+    sync = _linked()
+    assert sync.device_report(40.4, 2.0) == [("soloist", 40)]
+    assert sync.device_report(45.2, 2.1) == [("soloist", 45)]
+    assert sync.soloist_report(40, 2.2) == []
+    assert sync.soloist_report(45, 2.3) == []
+    assert sync.poll(3.1) == []
+    assert sync.next_deadline() is None
+
+
+def test_answers_to_a_fast_device_change_are_not_app_changes():
+    # audiocontrol delivers its events in batches, so several set_volume are
+    # on their way before the first answer. The 20 in the middle looks like
+    # the final value, and the 40 after it like a change made in the app.
+    sync = _linked(80)
+    for value in (40, 20, 40, 20):
+        assert sync.device_report(value, 2.0) == [("soloist", value)]
+    for value in (40, 20, 40, 20):
+        assert sync.soloist_report(value, 2.1) == []
+    assert sync.soloist_report(25, 2.2) == [("device", 25)]
+
+
+def test_lost_answer_is_not_taken_for_a_later_app_change():
+    sync = _linked(80)
+    sync.device_report(40, 2.0)
+    sync.device_report(20, 2.1)
+    assert sync.soloist_report(20, 2.2) == []
+    assert sync.poll(3.1) == []
+    assert sync.soloist_report(40, 4.0) == [("device", 40)]
+
+
+def test_app_change_to_a_volume_that_is_on_its_way():
+    # The app moves to 23 just before Soloist gets 77 and 23. Its report looks
+    # like the answer to the 23, but the 77 is still not a change in the app.
+    sync = _linked()
+    assert sync.device_report(77, 2.0) == [("soloist", 77)]
+    assert sync.device_report(23, 2.0) == [("soloist", 23)]
+    assert sync.soloist_report(23, 2.001) == []
+    assert sync.soloist_report(77, 2.002) == []
+    assert sync.soloist_report(23, 2.003) == [("device", 23)]
+
+
+def test_start_is_repeated_until_the_state_confirms_it():
+    sync = bridge.VolumeSync()
+    sync.device_report(20, 0)
+    sync.link(0)
+    assert sync.soloist_report(20, 0.1) == []
+    assert sync.poll(1.0) == [("soloist", 20), ("ask", None)]
+    sync.soloist_state(20)
+    assert sync.poll(3.0) == []
+    assert sync.next_deadline() is None
+
+
+def test_refused_set_volume_is_repeated():
+    sync = _linked(80)
+    assert sync.device_report(40, 2.0) == [("soloist", 40)]
+    assert sync.poll(3.0) == [("soloist", 40)]
+    assert sync.soloist_report(40, 3.1) == []
+    assert sync.poll(5.0) == []
+    assert sync.next_deadline() is None
+
+
+def test_change_on_both_sides_at_once_ends_with_equal_volumes():
+    # The app sends 35 while a set_volume 40 is on its way: the speaker goes
+    # to 35, Soloist ends at 40, and the slider has to follow the speaker.
+    sync = _linked()
+    assert sync.device_report(40, 2.0) == [("soloist", 40)]
+    assert sync.soloist_report(35, 2.001) == [("device", 35)]
+    assert sync.soloist_report(40, 2.002) == []
+    assert sync.device_report(35, 2.1) == []
+    assert sync.poll(3.0) == [("soloist", 35)]
+    assert sync.soloist_report(35, 3.01) == []
+
+
+def test_outdated_device_volume_is_not_sent_to_spotify():
+    # audiocontrol restarts at 80; the app then sets 20 before its events are
+    # back. The slider must not return to 80: the next touch would be loud.
+    sync = _linked(80)
+    sync.device_unknown()
+    assert sync.soloist_report(20, 2.0) == [("device", 20)]
+    assert sync.poll(3.0) == []
+    sync.unlink()
+    assert sync.link(4.0) == []
+    assert sync.device_report(20, 5.0) == [("soloist", 20), ("ask", None)]
+
+
+def test_rounding_of_the_mixer_is_not_a_change():
+    sync = _linked()
+    assert sync.device_report(30.9, 2.0) == []
+    assert sync.device_report(29.2, 2.1) == []
+
+
+def test_mixer_with_coarse_steps_has_the_last_word():
+    sync = _linked()
+    assert sync.soloist_report(50, 2.0) == [("device", 50)]
+    assert sync.device_report(53.3, 2.1) == []
+    assert sync.poll(3.0) == [("soloist", 53)]
+    assert sync.soloist_report(53, 3.1) == []
+    assert sync.poll(4.0) == []
+    assert sync.next_deadline() is None
+
+
+def test_device_change_while_the_slider_settles_is_not_lost():
+    sync = _linked()
+    sync.soloist_report(50, 2.0)
+    assert sync.device_report(50, 2.1) == []
+    assert sync.device_report(35, 2.4) == []
+    assert sync.poll(3.0) == [("soloist", 35)]
+
+
+def test_failed_device_write_moves_the_slider_back():
+    # The slider must show what the speaker does. audiocontrol reported 30
+    # last, so after a write it never confirmed the slider returns to 30.
+    sync = _linked()
+    assert sync.soloist_report(50, 2.0) == [("device", 50)]
+    assert sync.poll(3.0) == [("soloist", 30)]
+
+
+def test_unlinked_soloist_never_changes_the_device():
+    sync = _linked()
+    sync.unlink()
+    assert sync.soloist_report(100, 2.0) == []
+    assert sync.device_report(45, 2.1) == []
+    assert sync.next_deadline() is None
+    # The change made in between is what the next link starts with.
+    assert sync.link(5.0) == [("soloist", 45), ("ask", None)]
+    assert sync.soloist_report(100, 5.1) == []
+
+
+def test_unlink_during_a_pending_change_leaves_nothing_behind():
+    sync = _linked()
+    sync.soloist_report(50, 2.0)
+    sync.unlink()
+    assert sync.next_deadline() is None and sync.poll(9.0) == []
+    sync.device_report(50, 2.1)
+    assert sync.link(10.0) == [("soloist", 50), ("ask", None)]
+
+
+class FakeVolumeLink:
+    def __init__(self):
+        self.calls = []
+
+    def link(self):
+        self.calls.append("link")
+
+    def unlink(self):
+        self.calls.append("unlink")
+
+    def soloist_report(self, kind, percent):
+        self.calls.append((kind, percent))
+
+
+def test_volume_is_linked_only_while_this_device_is_active():
+    # Soloist's events describe the account's Connect session (see above), so
+    # the volume must not follow them while another device is playing.
+    conn, _ = _connection(active=False)
+    conn._volume = FakeVolumeLink()
+    conn._handle_event({"type": "auth_state", "logged_in": True,
+                        "is_active": False, "device_name": "tannoy"})
+    conn._handle_event({"type": "volume_changed", "volume": 90})
+    conn._handle_event({"type": "device_changed", "is_active": True,
+                        "device_name": "tannoy"})
+    conn._handle_event({"type": "volume_changed", "volume": 40})
+    conn._handle_event(PLAYBACK_STATE)
+    conn._handle_event({"type": "device_changed", "is_active": False,
+                        "device_name": "tannoy"})
+    conn._handle_event({"type": "volume_changed", "volume": 95})
+    assert conn._volume.calls == ["link", ("volume_changed", 40),
+                                  ("playback_state", 100), "unlink"]
+
+
+def test_device_write_uses_the_volume_audiocontrol_answers(monkeypatch):
+    # The event WebSocket can be down while the HTTP API works.
+    sync = _linked(80)
+    sync.device_unknown()
+    sync.soloist_report(20, 2.0)
+    link = bridge.VolumeLink(send=None)
+    monkeypatch.setattr(bridge, "write_device_volume", lambda percent: 23.4)
+    link._do(sync, "device", 20)
+    assert sync.poll(3.0) == [("soloist", 23)]
+
+
+def test_refused_device_write_is_survived(monkeypatch):
+    def refuse(percent):
+        raise RuntimeError("Volume control not available")
+    monkeypatch.setattr(bridge, "write_device_volume", refuse)
+    sync = _linked(30)
+    sync.soloist_report(50, 2.0)
+    bridge.VolumeLink(send=None)._do(sync, "device", 50)
+    assert sync.poll(3.0) == [("soloist", 30)]
+
+
+def _volume_link(monkeypatch, tmp_path, mode):
+    monkeypatch.setattr(bridge, "VOLUME_MODE_FILE", tmp_path / "volume-mode")
+    if mode is not None:
+        (tmp_path / "volume-mode").write_text(mode + "\n")
+    started = []
+    monkeypatch.setattr(bridge.threading, "Thread", lambda target, daemon: type(
+        "FakeThread", (), {"start": lambda self: started.append(target.__name__)})())
+    return bridge.VolumeLink(send=None), started
+
+
+def test_a_new_link_asks_soloist_for_its_state():
+    sent = []
+    link = bridge.VolumeLink(send=sent.append)
+    sync = bridge.VolumeSync()
+    sync.device_report(20, 0)
+    for action, percent in link._decide(sync, ("link", None), 0):
+        link._do(sync, action, percent)
+    assert sent == [{"type": "command", "command": "set_volume", "volume": 20},
+                    {"type": "command", "command": "get_state"}]
+
+
+def test_software_mode_never_syncs(monkeypatch, tmp_path):
+    # Soloist attenuates by itself there; syncing would attenuate twice.
+    for mode in ("software", None):
+        link, started = _volume_link(monkeypatch, tmp_path, mode)
+        link.link()
+        link.soloist_report("volume_changed", 40)
+        link.unlink()
+        assert started == [] and link._events.empty()
+
+
+def test_passthrough_mode_starts_the_threads_once(monkeypatch, tmp_path):
+    link, started = _volume_link(monkeypatch, tmp_path, "passthrough")
+    link.link()
+    link.link()
+    link.soloist_report("volume_changed", None)
+    assert started == ["_run", "_watch_device"]
+    assert link._events.qsize() == 2
