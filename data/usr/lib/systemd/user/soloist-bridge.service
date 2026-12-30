@@ -1,6 +1,11 @@
 [Unit]
 Description=Bridge between Spotify Soloist and audiocontrol
 After=soloist.service
+# The package enables this unit for every user, but the player user in
+# /etc/hifiberry.user is never root. If root has a user session or lingers, its
+# copy can take port 3549 first, and the player user's bridge then restarts
+# again and again. pipewire.service has the same condition.
+ConditionUser=!root
 # No PartOf=soloist.service: this unit is always-on (see [Install] below),
 # independent of whether soloist.service is ever started. It tracks
 # Soloist's on/off state itself -- _run_loop() re-reads ws.addr/ws.port on
