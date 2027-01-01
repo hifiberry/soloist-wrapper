@@ -7,13 +7,14 @@ is the adapter, and it is also where the WebUI's setup API lives.
 
 Runs as a systemd *user* service alongside soloist itself.
 
-Volume is deliberately NOT part of this bridge. Soloist attenuates in
-software (confirmed on hardware: `set_volume` moves Soloist's own gain but
-never touches the PipeWire sink), so two-way volume sync would double-
-attenuate. `start-soloist` pins Soloist to --initial-volume 100 once at
-login and the device volume is the single control from then on. This file
-must never send a `set_volume` command, and `translate()` must drop
-`volume_changed` events rather than forwarding them anywhere.
+Volume: the device volume (audiocontrol) is the only gain. Soloist 2.1.0
+added --volume-passthrough, with which it reports the slider of the Spotify
+app instead of attenuating in software, and `VolumeLink` keeps that slider
+and the device volume equal in both directions. `start-soloist` decides
+whether passthrough is in use and says so in VOLUME_MODE_FILE. Without it
+Soloist attenuates in software, so syncing would attenuate twice: the bridge
+then never sends `set_volume` and drops every volume report. `translate()`
+and `soloist_command()` do not deal with volume in either mode.
 """
 import json
 import logging
@@ -34,6 +35,10 @@ LOG = logging.getLogger("soloist-bridge")
 DATA_DIR = pathlib.Path.home() / ".local/share/soloist"
 VERSION_FILE = DATA_DIR / "version.json"
 ACR_UPDATE_URL = "http://localhost:1080/api/player/soloist/update"
+ACR_VOLUME_URL = "http://localhost:1080/api/volume"
+ACR_EVENTS_URL = "ws://localhost:1080/api/events"
+# Written by start-soloist before each launch: "passthrough" or "software".
+VOLUME_MODE_FILE = DATA_DIR / "volume-mode"
 COMMAND_PORT = 3549
 
 # Spotify's cover sizes, smallest to largest. Anything unrecognised sorts
@@ -150,10 +155,9 @@ def translate(event):
         if "repeat" in options:
             events.append({"type": "loop_mode_changed",
                            "loop_mode": loop_mode_from_repeat(options["repeat"])})
-        # NOTE: "volume" is present on this payload too, but is deliberately
-        # not translated into anything -- see the module docstring. The
-        # device volume is the single control; Soloist's own gain is pinned
-        # once at login by start-soloist and never touched again.
+        # NOTE: "volume" is present on this payload too, but audiocontrol's
+        # generic player has no volume event -- its volume is global, not
+        # per player. VolumeLink handles it; see the module docstring.
         return events
 
     if kind == "track_changed":
@@ -187,8 +191,7 @@ def translate(event):
         return [{"type": "queue_changed", "queue": _queue_entries(event.get("upcoming"))}]
 
     # auth_state and device_changed feed /status, not audiocontrol.
-    # volume_changed is intentionally dropped -- see the module docstring:
-    # the bridge never syncs volume in either direction.
+    # volume_changed feeds VolumeLink -- see the module docstring.
     # context_changed carries no fields audiocontrol's generic song needs
     # (title/artist/album/artwork all come from playback_state/track_changed).
     # error is logged by the caller. Everything else is ignored on purpose.
@@ -198,10 +201,9 @@ def translate(event):
 def soloist_command(payload):
     """An audiocontrol command_url body -> zero or more Soloist commands.
 
-    Never emits `set_volume` -- see the module docstring. audiocontrol's
-    soloist.json capability list has no "volume" entry, so ACR itself never
-    sends a volume command here, but the omission is deliberate on this side
-    too: this function has no case for it.
+    Never emits `set_volume`: audiocontrol's volume is global, so it never
+    sends one player a volume command (soloist.json lists no "volume"
+    capability). VolumeLink follows the global volume instead.
     """
     command = payload.get("command")
 
@@ -301,6 +303,271 @@ class AcrPoster:
             post_to_acr(event)
 
 
+def volume_passthrough_enabled():
+    """Whether the running soloist was started with --volume-passthrough."""
+    try:
+        return VOLUME_MODE_FILE.read_text().strip() == "passthrough"
+    except (OSError, ValueError):
+        return False
+
+
+def read_device_volume():
+    """The device volume in percent, or None without a volume control."""
+    with urlrequest.urlopen(ACR_VOLUME_URL + "/info", timeout=2) as response:
+        state = json.load(response).get("current_state") or {}
+    return state.get("percentage")
+
+
+def write_device_volume(percent):
+    """Set the device volume. Returns what the mixer made of it, in percent."""
+    req = urlrequest.Request(ACR_VOLUME_URL + "/set",
+                             data=json.dumps({"percentage": percent}).encode(),
+                             headers={"Content-Type": "application/json"},
+                             method="POST")
+    with urlrequest.urlopen(req, timeout=2) as response:
+        answer = json.load(response)
+    if not answer.get("success"):
+        raise RuntimeError(answer.get("message"))
+    return (answer.get("new_state") or {}).get("percentage")
+
+
+class VolumeSync:
+    """Decides how the device volume and the Spotify slider follow each other.
+
+    A pure state machine: every method takes the current time and returns
+    what to do as (action, percent) tuples. "device" and "soloist" set the
+    volume on that side, "ask" asks Soloist for its state. VolumeLink does
+    the I/O.
+
+    - The device volume wins when the link starts. Until Soloist's state says
+      that it has taken it over, nothing it reports reaches the speaker.
+    - After that the last change wins, on whichever side it was made.
+    - Soloist answers a set_volume with the same event as a change made in
+      the app, but only if the value is new to it. Such answers must not be
+      followed: with several on their way, that would send the speaker back
+      to an older volume.
+    - audiocontrol reports a change more than once, and out of step with a
+      moving slider. Its reports within SETTLE seconds of a write are
+      therefore not followed one by one; the last one is compared when the
+      slider has come to rest.
+    """
+
+    SETTLE = 1.0
+    MAX_RETRY = 30.0
+    # Mixers have their own steps, so a volume can read back a little off.
+    TOLERANCE = 1
+
+    def __init__(self):
+        self._level = None        # the volume both sides should have
+        self._device = None       # audiocontrol's last report, None if unknown
+        self._soloist = None      # Soloist's last report
+        self._sent = []           # set_volume values not answered yet
+        self._linked = False
+        self._confirmed = False   # Soloist has taken over the device volume
+        self._retry = self.SETTLE
+        self._check_at = None     # when to check that Soloist has _level
+        self._settled_at = None
+
+    def link(self, now):
+        """Soloist became the active Connect device."""
+        self._linked = True
+        self._confirmed = False
+        self._soloist = None
+        self._sent = []
+        self._level = self._device
+        return self._to_soloist(now)
+
+    def unlink(self):
+        self._linked = False
+        self._check_at = self._settled_at = None
+
+    def device_unknown(self):
+        """audiocontrol cannot be heard; its last report may be outdated."""
+        self._device = None
+
+    def device_report(self, percent, now):
+        self._device = round(percent)
+        if not self._linked or self._settled_at is not None:
+            return []
+        if self._level is not None and abs(self._device - self._level) <= self.TOLERANCE:
+            return []
+        self._level = self._device
+        return self._to_soloist(now)
+
+    def soloist_state(self, percent):
+        """The volume in Soloist's state, which is not a change by itself."""
+        self._soloist = percent
+        if percent == self._level:
+            self._confirmed = True
+            if self._sent == [percent]:
+                self._sent = []  # it had this volume already: no answer comes
+
+    def soloist_report(self, percent, now):
+        """Soloist's volume changed, through the app or a set_volume."""
+        self._soloist = percent
+        if percent in self._sent:
+            self._sent.remove(percent)
+            return []
+        if not self._linked or not self._confirmed:
+            return []
+        self._level = percent
+        self._settled_at = now + self.SETTLE
+        return [("device", percent)]
+
+    def next_deadline(self):
+        """When poll() has something to do next, or None."""
+        return min((t for t in (self._check_at, self._settled_at) if t is not None),
+                   default=None)
+
+    def poll(self, now):
+        if self._settled_at is not None and now >= self._settled_at:
+            self._settled_at = None
+            return self.device_report(self._device, now) if self._device is not None else []
+        if self._check_at is not None and now >= self._check_at:
+            self._check_at = None
+            self._sent = []  # answers take milliseconds; what is left is lost
+            if not self._confirmed or self._soloist != self._level:
+                return self._to_soloist(now, retry=min(self._retry * 2, self.MAX_RETRY))
+        return []
+
+    def _to_soloist(self, now, retry=SETTLE):
+        if self._level is None:
+            return []
+        self._sent.append(self._level)
+        self._retry = retry
+        self._check_at = now + retry
+        actions = [("soloist", self._level)]
+        if not self._confirmed:
+            actions.append(("ask", None))
+        return actions
+
+
+class VolumeLink:
+    """Feeds VolumeSync from both sides and carries out what it decides.
+
+    One thread owns the VolumeSync and does every write, so neither a slow
+    audiocontrol nor a slow Soloist can hold up the WebSocket reader (see
+    AcrPoster). A second one listens for volume changes on audiocontrol's
+    event WebSocket. Both start with the first link(), so a device that never
+    uses passthrough does not pay for them.
+    """
+
+    def __init__(self, send):
+        self._send = send
+        self._events = queue.Queue()
+        self._started = False
+
+    # -- called by SoloistConnection, from the reader thread -----------
+
+    def link(self):
+        if not volume_passthrough_enabled():
+            return
+        if not self._started:
+            self._started = True
+            for target in (self._run, self._watch_device):
+                threading.Thread(target=target, daemon=True).start()
+        self._events.put(("link", None))
+
+    def unlink(self):
+        if self._started:
+            self._events.put(("unlink", None))
+
+    def soloist_report(self, kind, percent):
+        if self._started and isinstance(percent, (int, float)):
+            self._events.put((kind, round(percent)))
+
+    # -- threads -------------------------------------------------------
+
+    def _run(self):
+        sync = VolumeSync()
+        while True:
+            deadline = sync.next_deadline()
+            timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            try:
+                event = self._events.get(timeout=timeout)
+            except queue.Empty:
+                event = ("poll", None)
+            try:
+                for action, percent in self._decide(sync, event, time.monotonic()):
+                    self._do(sync, action, percent)
+            except Exception as exc:  # noqa: BLE001 - costs one event, not the thread
+                LOG.warning("Failed to handle volume event %r: %s", event, exc)
+
+    @staticmethod
+    def _decide(sync, event, now):
+        kind, percent = event
+        if kind == "link":
+            return sync.link(now)
+        if kind == "unlink":
+            sync.unlink()
+            return []
+        if kind == "device_unknown":
+            sync.device_unknown()
+            return []
+        if kind == "device":
+            return sync.device_report(percent, now)
+        if kind == "playback_state":
+            sync.soloist_state(percent)
+            return []
+        if kind == "volume_changed":
+            return sync.soloist_report(percent, now)
+        return sync.poll(now)
+
+    def _do(self, sync, action, percent):
+        LOG.debug("Volume: %s %s", action, percent)
+        if action == "ask":
+            self._send({"type": "command", "command": "get_state"})
+            return
+        if action == "soloist":
+            self._send({"type": "command", "command": "set_volume", "volume": percent})
+            return
+        try:
+            result = write_device_volume(percent)
+        except Exception as exc:  # noqa: BLE001 - poll() moves the slider back
+            LOG.warning("Could not set the device volume: %s", exc)
+            return
+        # Do not depend on the event for this: the event WebSocket may be
+        # down, and the volume from before the write would then look current.
+        if isinstance(result, (int, float)):
+            sync.device_report(result, time.monotonic())
+
+    def _watch_device(self):
+        import websocket  # python3-websocket (websocket-client)
+
+        backoff = 1
+        while True:
+            ws = None
+            try:
+                ws = websocket.create_connection(ACR_EVENTS_URL, timeout=10)
+                ws.settimeout(None)  # silence is normal, see _run_loop
+                ws.send(json.dumps({"players": None, "event_types": ["volume_changed"]}))
+                # Read it after subscribing, so no change can fall in between.
+                self._device_report(read_device_volume())
+                backoff = 1
+                while True:
+                    raw = ws.recv()
+                    if not raw:
+                        break
+                    event = json.loads(raw)
+                    if event.get("type") == "volume_changed":
+                        self._device_report(event.get("percentage"))
+            except Exception as exc:  # noqa: BLE001 - any failure means reconnect
+                LOG.debug("audiocontrol volume events: %s", exc)
+            finally:
+                self._events.put(("device_unknown", None))
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:  # noqa: BLE001 - already tearing down
+                        pass
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+
+    def _device_report(self, percent):
+        if isinstance(percent, (int, float)):
+            self._events.put(("device", percent))
+
+
 class SoloistConnection:
     """Owns the WebSocket to soloist, and the state /status reports."""
 
@@ -313,6 +580,7 @@ class SoloistConnection:
         # logged_in still True from the previous session (Important D).
         self._state_lock = threading.Lock()
         self._poster = poster
+        self._volume = VolumeLink(self.send)
         self.logged_in = False
         self.is_active = False
         self.device_name = None
@@ -455,6 +723,7 @@ class SoloistConnection:
                 LOG.warning("WebSocket error: %s", exc)
             finally:
                 self._mark_disconnected()
+                self._volume.unlink()
                 with self._ws_lock:
                     self._ws = None
                 if ws is not None:
@@ -519,10 +788,15 @@ class SoloistConnection:
                 # announced it may have been held back as "paused" below, so
                 # ask for a fresh snapshot to report the real state now.
                 self.send({"type": "command", "command": "get_state"})
+                self._volume.link()
             elif was_active and not self.is_active:
                 # Playback moved to another device: this endpoint is no
                 # longer producing audio, whatever the account is doing.
                 self._poster.submit({"type": "state_changed", "state": "paused"})
+                self._volume.unlink()
+
+        if kind in ("playback_state", "volume_changed") and self.is_active:
+            self._volume.soloist_report(kind, event.get("volume"))
 
         for acr_event in translate(event):
             self._poster.submit(self._gate_inactive(acr_event))

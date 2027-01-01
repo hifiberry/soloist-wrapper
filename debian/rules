@@ -7,15 +7,17 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 override_dh_auto_build:
 
 override_dh_auto_test:
-	# All three suites are self-contained: soloist-fetch's CDN and
-	# soloist-update's soloist-fetch are always faked (sed-substituted copies
-	# pointed at a loopback HTTP server or a local mock script), and
-	# soloist-bridge's tests exec() the pure translation functions with no
-	# network or subprocess involved -- so all three touch no real network
-	# and are safe to run on every build. A suite nothing executes rots, so
-	# wire all three in rather than leaving this target empty.
+	# All suites are self-contained: soloist-fetch's CDN, soloist-update's
+	# soloist-fetch and start-soloist's config-server, audiocontrol and
+	# Soloist binary are always faked (sed-substituted copies pointed at a
+	# loopback HTTP server or a local mock script), and soloist-bridge's
+	# tests exec() its functions and state machine with no network or
+	# subprocess involved -- so none touches a real network and all are safe
+	# to run on every build. A suite nothing executes rots, so wire them all
+	# in rather than leaving this target empty.
 	tests/test_soloist_fetch.sh
 	tests/test_soloist_update.sh
+	tests/test_start_soloist.sh
 	python3 -m pytest tests/test_soloist_bridge.py -v
 
 override_dh_auto_install:

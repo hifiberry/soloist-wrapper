@@ -16,20 +16,20 @@
 # correctly on its own. Naming a node explicitly would risk pinning audio to
 # the raw ALSA device and bypassing the EQ, so the flag is omitted entirely.
 #
-# --initial-volume 100 is mandatory, not cosmetic. Soloist's own default is
-# 40 and it attenuates in SOFTWARE (confirmed on hardware: sending
-# set_volume 40 over the control websocket left the PipeWire sink volume at
-# 1.00, unchanged) -- so an unconfigured Soloist ships roughly 8 dB quieter
-# than the librespot it replaces, with nothing in the UI to explain why.
-# Soloist has no ALSA mixer options at all, so pinning it at 100 and letting
-# the device volume be the single control is the only workable arrangement;
-# do not remove this flag or "sync" it to anything.
+# Volume: the device volume is the only gain. With --volume-passthrough
+# (Soloist 2.1.0 and later) Soloist plays at full level and only reports the
+# slider of the Spotify app; soloist-bridge keeps it and the device volume
+# equal. See the block that sets VOLUME_OPTS for when that is not possible.
+# Soloist then attenuates in SOFTWARE, and --initial-volume 100 is mandatory,
+# not cosmetic: its own default is 40, which would ship roughly 8 dB quieter
+# than librespot with nothing in the UI to explain why.
 set -u
 
 DATA_DIR="${HOME}/.local/share/soloist"
 CACHE_DIR="${HOME}/.cache/soloist"
 BIN="${HOME}/.local/bin/soloist"
 CONFIG_SERVER="http://127.0.0.1:1081"
+AUDIOCONTROL="http://127.0.0.1:1080"
 
 # Run only as root or the configured HiFiBerry user (mirrors start-librespot).
 CURRENT_USER=$(whoami)
@@ -203,6 +203,46 @@ cleanup_on_expiry() {
 }
 trap 'cleanup_on_expiry $?' EXIT
 
+# Passthrough needs two things, and is not used if either is missing:
+#  - a build that knows the flag. An unknown flag makes Soloist exit, and an
+#    older build can stay installed for up to 60 days after an upgrade of
+#    this package (see soloist-update).
+#  - a volume control in audiocontrol to pass the volume to. On a card
+#    without one, the slider in the Spotify app would do nothing at all.
+# audiocontrol may still be starting at boot, and opens its port only after
+# it has found the volume control, hence the retries for up to 60s (the same
+# as for config-server above). If it does not answer even then, music without
+# volume sync is better than no music.
+#
+# soloist-bridge must not sync the volume of a Soloist that attenuates by
+# itself, so it is told which of the two is running.
+VOLUME_MODE="software"
+VOLUME_OPTS=(--initial-volume 100)
+if "$BIN" --help 2>&1 | grep -q -- '--volume-passthrough'; then
+  if ! VOLUME_INFO=$(curl --silent --fail --max-time 5 \
+      --retry 60 --retry-delay 1 --retry-max-time 60 --retry-connrefused \
+      "${AUDIOCONTROL}/api/volume/info"); then
+    echo "audiocontrol does not answer; no volume sync until the next start" >&2
+  fi
+  DEVICE_VOLUME=$(printf '%s' "$VOLUME_INFO" | python3 -c '
+import json, sys
+print(round(json.load(sys.stdin)["current_state"]["percentage"]))
+' 2>/dev/null)
+  if [ -n "$DEVICE_VOLUME" ]; then
+    VOLUME_MODE="passthrough"
+    VOLUME_OPTS=(--volume-passthrough --initial-volume "$DEVICE_VOLUME")
+    # Without passthrough Soloist attenuates through the volume of its
+    # PipeWire stream, and WirePlumber saves that and restores it for the
+    # next stream. In passthrough mode nothing would ever raise it again, so
+    # the last slider position from before the upgrade would stay as a
+    # hidden attenuation. Start each stream at full level instead.
+    export PIPEWIRE_PROPS='{ state.restore-props = false }'
+  else
+    echo "No device volume control; Soloist adjusts the volume itself"
+  fi
+fi
+echo "$VOLUME_MODE" > "${DATA_DIR}/volume-mode"
+
 echo "Starting Soloist as \"$NAME\""
 "$BIN" \
   --device-name "$NAME" \
@@ -210,5 +250,5 @@ echo "Starting Soloist as \"$NAME\""
   --data-dir "$DATA_DIR" \
   --cache-dir "$CACHE_DIR" \
   --cache-size 500 \
-  --initial-volume 100 \
+  "${VOLUME_OPTS[@]}" \
   --ws 127.0.0.1:0

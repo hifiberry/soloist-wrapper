@@ -11,6 +11,19 @@ and each user must supply their own Soloist API key from the Spotify for
 Developers dashboard, entered through the WebUI and stored in ConfigDB. A
 Spotify Premium account is required.
 
+## Volume
+
+The Spotify app and HiFiBerryOS control one volume, the device volume.
+`start-soloist` runs Soloist with `--volume-passthrough`, so Soloist plays at
+full level and only reports the slider of the Spotify app. `soloist-bridge`
+applies it to audiocontrol's volume, and reports changes made elsewhere (WebUI,
+AirPlay) back to Spotify, while this device is the active Spotify Connect
+device. When it becomes active, the device volume wins: the slider moves, not
+the speaker.
+
+`~/.local/share/soloist/volume-mode` says which mode the running Soloist was
+started in, `passthrough` or `software`.
+
 ## Known limitations
 
 - **No outbound HTTPS, no Soloist.** `soloist-fetch` downloads the Soloist
@@ -26,16 +39,11 @@ Spotify Premium account is required.
   risk, not a bug: the key is never written to a service unit, environment
   file, or log, and the local-user threat model is the same one every other
   process-argument secret on the device already accepts.
-- **Volume is not synchronised between Spotify and the device mixer.**
-  `soloist-bridge` deliberately drops Soloist's `volume_changed` events and
-  never issues a `set_volume` command (see the bridge's command
-  translation). The device volume is pinned once, at startup, by
-  `start-soloist --initial-volume 100`; remote volume changes made from the
-  Spotify app move Soloist's internal attenuation but are not reflected
-  back to ACR or the device mixer. See the spec's "Volume reconciliation"
-  section for why forwarding was considered and rejected (Spotify's app
-  slider is quantised to 16 steps, coarser than ACR's own range, and
-  correct forwarding would need a reset-to-100 echo-suppression loop).
+- **No volume sync without a device volume control.** On a card without one,
+  with a Soloist build older than 2.1.0, or if audiocontrol does not answer
+  within 60 seconds when Soloist starts, Soloist adjusts the volume in
+  software and the slider in the Spotify app is independent of the device
+  volume (see [Volume](#volume)).
 - **`/api/soloist/command` does not 404.** No nginx location proxies it, so an
   unmatched request falls through to the WebUI SPA's catch-all: `GET` answers
   200 with the app's `index.html`, `POST` answers 405. It never reaches
