@@ -1,3 +1,15 @@
+hifiberry-soloist-wrapper (0.1.11) trixie; urgency=medium
+
+  * The Spotify app and the device have one volume. The slider in the app
+    moves the device volume and shows changes made elsewhere. Before, both
+    attenuated separately. When this device becomes active, its volume stays
+    and the slider moves. Needs Soloist 2.1.0 and a volume control;
+    otherwise nothing changes. Contributed by heikotroetsch (#8).
+  * soloist-bridge no longer starts for root, where it could take the port
+    of the player user's bridge. Contributed by heikotroetsch (#9).
+
+ -- HiFiBerry <support@hifiberry.com>  Fri, 01 Jan 2027 11:51:24 +0100
+
 hifiberry-soloist-wrapper (0.1.10) trixie; urgency=medium
 
   * Don't report Soloist as playing while it is not the active Spotify
